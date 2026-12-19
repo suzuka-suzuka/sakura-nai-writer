@@ -1,13 +1,13 @@
 import type { Action, ContextInput, Direction, Endpoint, Library, Manuscript, Operation, Preferences, Preset, Probability, RequestPlan, SelectionRange, Shelf, Story, StorySummary } from './core/types'
 import { preferences, defaultEndpoint, editDirection, presetsFor, switchModel } from './core/models'
-import { blankEndpoint, loadSakuraUrl } from './core/endpoint'
+import { blankEndpoint, loadSakuraConfig, type SakuraConfig } from './core/endpoint'
 import { createStory, duplicateStory, summary } from './core/story'
 import { applyChange, change, createDoc, jump, length, plain, redo, replace, run, storyStep, undo } from './core/manuscript'
 import { errorText } from './core/utils'
 import { preview as previewRequest, write } from './core/engine'
 import { scriptsSuspended, type UserScript } from './scripts/model'
 import type { ScriptPipeline } from './scripts/runner'
-import { clearKeys, ConflictError, destroyStory, openLibrary, persistEndpoint, readEndpoint, readPrefs, readStory, saveSetting, saveStories, setting } from './core/storage'
+import { clearKeys, ConflictError, destroyStory, openLibrary, persistEndpoint, readActiveProfile, readPrefs, readStory, saveSetting, saveStories, setting } from './core/storage'
 import type { Imported } from './files/formats'
 import { fileJob } from './files/background'
 import { adventureInput, type InputMode } from './core/adventure'
@@ -30,6 +30,7 @@ export interface EditorHandle {
   selected:()=>SelectionRange
 }
 type Running={action:Action;partial:string;preview?:Manuscript;controller:AbortController}
+const configRetryDelays=[800,2400]
 export interface State {
   ready:boolean
   persistent:boolean
@@ -38,7 +39,7 @@ export interface State {
   library:Library
   story:Story
   prefs:Preferences
-  sakuraUrl:string|null
+  sakuraConfig:SakuraConfig
   endpoint:Endpoint
   globalScripts:UserScript[]
   reading?:{name:string;controller:AbortController}
@@ -57,7 +58,8 @@ export interface State {
 export class Studio {
   state:State={
     ready:false,persistent:true,saving:'saved',saveError:'',library:{stories:[],shelves:[],presets:[]},story:createStory(),prefs:preferences,
-    sakuraUrl:null,endpoint:defaultEndpoint,globalScripts:[],layers:[],selection:{from:0,to:0},panel:'story',drawer:null,toolbar:true,focus:false,speech:false,
+    sakuraConfig:{status:'unavailable',url:null,reason:'尚未加载',retryable:true},
+    endpoint:defaultEndpoint,globalScripts:[],layers:[],selection:{from:0,to:0},panel:'story',drawer:null,toolbar:true,focus:false,speech:false,
   }
   get story(){return this.state.story}
   get doc(){return this.story.doc}
@@ -87,8 +89,16 @@ export class Studio {
   private initialized=false
   private pending=false
   private channel?:BroadcastChannel
+  private connectionMode:'default'|'match'|'fixed'='default'
+  private configRequest?:AbortController
+  private configRetry?:ReturnType<typeof setTimeout>
   subscribe=(notify:()=>void)=>{ this.listeners.add(notify);return ()=>{this.listeners.delete(notify)} }
   dispose(){
+    this.cancelConfig()
+    if(typeof window!=='undefined'){
+      window.removeEventListener('online',this.retryConfig)
+      window.removeEventListener('offline',this.offline)
+    }
     clearTimeout(this.timer)
     clearTimeout(this.saveTimer)
     this.channel?.close()
@@ -103,16 +113,60 @@ export class Studio {
     this.state={...this.state,...changes}
     for(const notify of this.listeners)notify()
   }
+  // A late config may choose the first-run default or relabel a matching
+  // saved URL. It must never move credentials or overwrite a new connection.
+  private endpointFor(config:SakuraConfig,endpoint=this.endpoint):Endpoint{
+    if(this.connectionMode==='fixed')return endpoint
+    if(this.connectionMode==='match')return {...endpoint,provider:endpoint.url===config.url?'sakura':'custom'}
+    return config.status==='loading'?blankEndpoint(null,'sakura'):blankEndpoint(config.url)
+  }
+  private setConfig(sakuraConfig:SakuraConfig){
+    this.update({sakuraConfig,endpoint:this.endpointFor(sakuraConfig)})
+  }
+  private cancelConfig(){
+    clearTimeout(this.configRetry)
+    this.configRequest?.abort()
+    this.configRequest=undefined
+  }
+  private offline=()=>{
+    if(this.state.sakuraConfig.status==='ready')return
+    this.cancelConfig()
+    this.setConfig({status:'unavailable',url:null,reason:'当前离线，联网后会自动重试',retryable:true})
+  }
+  retryConfig=()=>{
+    if(this.configRequest||this.state.sakuraConfig.status==='ready')return
+    clearTimeout(this.configRetry)
+    void this.fetchConfig(1)
+  }
+  private async fetchConfig(attempt:number){
+    const request=new AbortController()
+    this.configRequest=request
+    this.setConfig({status:'loading',url:null,attempt})
+    const config=await loadSakuraConfig(request.signal)
+    if(request.signal.aborted)return
+    this.configRequest=undefined
+    const delay=configRetryDelays[attempt-1]
+    if(config.status==='unavailable'&&config.retryable&&delay!==undefined){
+      if(navigator.onLine===false){this.offline();return}
+      this.configRetry=setTimeout(()=>void this.fetchConfig(attempt+1),delay)
+    }else this.setConfig(config)
+  }
   async init(){
     if(this.initialized)return
     this.initialized=true
-    const config=loadSakuraUrl()
+    if(typeof window!=='undefined'){
+      window.addEventListener('online',this.retryConfig)
+      window.addEventListener('offline',this.offline)
+      this.retryConfig()
+    }
     try{
-      const [library,prefs,endpoint,id,globalScripts]=await Promise.all([openLibrary(),readPrefs(),config.then(url=>readEndpoint(undefined,url)),setting('current',''),setting<UserScript[]>('scripts',[])])
+      const [library,prefs,profile,id,globalScripts]=await Promise.all([openLibrary(),readPrefs(),readActiveProfile(),setting('current',''),setting<UserScript[]>('scripts',[])])
       const recent=library.stories.filter(s=>!s.deleted).sort((a,b)=>b.updated-a.updated)
       const current=recent.find(s=>s.id===id)??recent[0]
       const story=current?await readStory(current.id):undefined
-      this.update({ready:true,library,prefs,sakuraUrl:await config,endpoint,globalScripts,story:story??createStory('未命名故事','',prefs,library.presets)})
+      if(profile)this.connectionMode=profile.matchSakura?'match':'fixed'
+      const endpoint=this.endpointFor(this.state.sakuraConfig,profile?.endpoint)
+      this.update({ready:true,library,prefs,endpoint,globalScripts,story:story??createStory('未命名故事','',prefs,library.presets)})
       if(typeof BroadcastChannel==='function'){
         try{
           this.channel=new BroadcastChannel('sakura-writer:changes')
@@ -120,8 +174,7 @@ export class Studio {
         }catch{ /* IndexedDB revision checking also works without cross-tab notifications. */ }
       }
     }catch(e){
-      const sakuraUrl=await config
-      this.update({ready:true,sakuraUrl,endpoint:blankEndpoint(sakuraUrl),persistent:false,saving:'failed',saveError:'浏览器存储不可用，当前稿件只在内存中，请及时导出。'+errorText(e)})
+      this.update({ready:true,persistent:false,saving:'failed',saveError:'浏览器存储不可用，当前稿件只在内存中，请及时导出。'+errorText(e)})
     }
   }
   private async refresh(){
@@ -175,7 +228,8 @@ export class Studio {
     void this.localSetting('preferences',prefs)
   }
   async connect(endpoint:Endpoint){
-    if(this.state.persistent)await persistEndpoint(endpoint,this.state.sakuraUrl)
+    if(this.state.persistent)await persistEndpoint(endpoint,this.state.sakuraConfig.url)
+    this.connectionMode='fixed'
     this.dismissReader()
     this.stopSpeech?.()
     this.update({endpoint,last:undefined})
@@ -184,7 +238,8 @@ export class Studio {
     if(this.state.persistent)await clearKeys()
     this.dismissReader()
     this.stopSpeech?.()
-    this.update({endpoint:blankEndpoint(this.state.sakuraUrl),last:undefined})
+    this.connectionMode='default'
+    this.update({endpoint:this.endpointFor(this.state.sakuraConfig),last:undefined})
   }
   private async store(stories:Story[]){
     let saved:Story[]

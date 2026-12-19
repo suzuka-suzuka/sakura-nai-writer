@@ -22,14 +22,36 @@ export function parseSakuraUrl(config:unknown):string|null {
     return url===OFFICIAL?null:url
   }catch{return null}
 }
-// The writer is statically hosted, sometimes in a subdirectory. Fetch only its
-// public address config and never cache it with the offline application shell.
-export async function loadSakuraUrl():Promise<string|null>{
-  if(typeof window==='undefined')return null
+export type SakuraConfig =
+  | {status:'loading';url:null;attempt:number}
+  | {status:'ready';url:string}
+  | {status:'unavailable';url:null;reason:string;retryable:boolean}
+
+const configError=(reason:string,retryable=false):SakuraConfig=>({status:'unavailable',url:null,reason,retryable})
+
+// Keep redirects within the writer's origin, including when mounted in a
+// subdirectory. Only this public configuration request can follow redirects.
+export async function loadSakuraConfig(signal:AbortSignal):Promise<SakuraConfig>{
+  const request=new AbortController()
+  const cancel=()=>request.abort()
+  signal.addEventListener('abort',cancel,{once:true})
+  const timeout=setTimeout(cancel,15_000)
   try{
-    const res=await fetch('./connection.config.json',{cache:'no-store',credentials:'omit',redirect:'error',signal:AbortSignal.timeout(3500)})
-    return res.ok?parseSakuraUrl(await res.json()):null
-  }catch{return null}
+    if(signal.aborted)cancel()
+    const res=await fetch('./connection.config.json',{
+      mode:'same-origin',redirect:'follow',cache:'no-store',credentials:'omit',priority:'high',signal:request.signal,
+    })
+    if(!res.ok)return configError('HTTP '+res.status,res.status===408||res.status>=500)
+    const url=parseSakuraUrl(await res.json())
+    return url?{status:'ready',url}:configError('服务地址缺失或无效')
+  }catch(error){
+    if(request.signal.aborted)return configError('请求超时',true)
+    if(error instanceof SyntaxError)return configError('配置文件格式错误')
+    return configError('网络连接失败',true)
+  }finally{
+    clearTimeout(timeout)
+    signal.removeEventListener('abort',cancel)
+  }
 }
 export function blankEndpoint(sakuraUrl:string|null,provider:Provider=sakuraUrl?'sakura':'official'):Endpoint {
   if(provider==='custom')return {...customEndpoint}

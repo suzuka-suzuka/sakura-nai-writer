@@ -177,7 +177,7 @@ export function Library({collapse}:{collapse:()=>void}){
     <div className="account-bar">
       <button className="service-button" onClick={()=>w.show('settings',{key:'connection'})}>
         <span className={'service-icon'+(w.endpoint.key?' online':'')}>{w.endpoint.key?<Sparkles size={16}/>:<KeyRound size={16}/>}</span>
-        <span><b>{providerLabels[w.endpoint.provider]}</b><small>{w.endpoint.key?'已配置密钥':'设置 API 密钥'}</small></span>
+        <span><b>{providerLabels[w.endpoint.provider]}</b><small>{w.endpoint.key?'已配置密钥':w.endpoint.provider==='sakura'&&!w.endpoint.url?'正在加载地址…':'设置 API 密钥'}</small></span>
       </button>
       <IconButton icon={Settings2} label="用户设置" size={20} onClick={()=>w.show('settings',{key:'interface'})}/>
     </div>

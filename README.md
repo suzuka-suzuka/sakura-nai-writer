@@ -71,7 +71,9 @@ npm run bundle
 
 上传 `dist/` 中的文件，或解压 `release/sakura-nai-writer-web.zip` 到静态站点。让 `index.html` 位于站点根目录或带结尾斜线的子目录。请通过 HTTPS 或本机 HTTP 访问，直接双击本地 HTML 无法加载全部资源。服务端应正确提供 JS、CSS、WebP、`.bin` 词表和 `application/wasm`，并允许同源加载 Worker。
 
-[public/connection.config.json](public/connection.config.json) 与 Sakura NAI Web 使用相同的 `sakura.url` 字段。部署后可直接编辑 `index.html` 同目录的 `connection.config.json`，刷新页面生效，无需重新构建。**这是公开文件，只填服务地址，切勿写入密钥。** 页面加载时会单独读取它，离线缓存不包含此文件。首次使用时优先选中 Sakura Key，地址未配置或不可用时默认选中官方。已有连接优先保留原地址，详见[配置迁移说明](docs/compatibility.md#接口选择)。
+[public/connection.config.json](public/connection.config.json) 与 Sakura NAI Web 使用相同的 `sakura.url` 字段。部署后可直接编辑 `index.html` 同目录的 `connection.config.json`，刷新页面生效，无需重新构建。**这是公开文件，只填服务地址，切勿写入密钥。** 站点应直接返回 JSON，或仅在同源地址间跳转。离线缓存不包含此文件。
+
+书库打开时会在后台读取配置。首次使用优先选择 Sakura Key，加载期间可以写作，也可以切到官方或自定义接口。如果看到「Sakura 接口配置不可用」，检查提示里的原因，网络恢复后可点 **重新加载**，无需刷新稿件。配置恢复时会保留你已填写的其他密钥。详见[重试与配置迁移说明](docs/compatibility.md#接口选择)。
 
 生产版首次在线加载并完成静态缓存后，可以离线打开书库、写作、查看上下文及导出文件。生成和远程语音仍需联网。更新时建议对 `sw.js` 和 `index.html` 使用再验证缓存策略，关闭旧标签页后重新打开。部署包只包含运行资源和依赖许可。
 

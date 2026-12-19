@@ -124,8 +124,9 @@ async function deviceKey() {
 }
 type SavedEndpoint=Omit<Endpoint,'key'>&{profileVersion?:number}
 const identity=(endpoint:SavedEndpoint)=>endpoint.provider+'|'+rootOf(endpoint)
+const legacyCustom=(item:SavedEndpoint)=>item.provider==='custom'&&!item.profileVersion
 const legacySakura=(item:SavedEndpoint|null|undefined,url?:string|null)=>
-  !!url&&item?.provider==='custom'&&!item.profileVersion&&item.url===url
+  !!url&&item?.url===url&&legacyCustom(item)
 const ephemeral=(id:string)=>'writer:session:'+id
 const encoder=new TextEncoder()
 async function sealEndpoint(endpoint:Endpoint) {
@@ -180,6 +181,14 @@ export async function persistEndpoint(endpoint:Endpoint,sakuraUrl:string|null=nu
     }
   }catch{ /* Non-remembered keys still work in memory when session storage is blocked. */ }
 }
+// Read the active profile once, independently of the site configuration.
+// Only a dedicated Sakura profile or an old, pre-selector custom profile
+// may be relabelled when the configured URL arrives.
+export async function readActiveProfile(){
+  const saved=await setting<SavedEndpoint|null>('endpoint',null)
+  if(!saved?.url)return null
+  return {endpoint:await unlockEndpoint(saved),matchSakura:saved.provider==='sakura'||legacyCustom(saved)}
+}
 export async function readEndpoint(provider?:Provider,sakuraUrl?:string|null):Promise<Endpoint>{
   const fallback=blankEndpoint(sakuraUrl??null,provider)
   const load=(key:string)=>setting<SavedEndpoint|null>(key,null)
@@ -195,11 +204,13 @@ export async function readEndpoint(provider?:Provider,sakuraUrl?:string|null):Pr
   const retired=saved.provider==='sakura'&&sakuraUrl!==undefined&&saved.url!==sakuraUrl
   const source=legacySakura(saved,sakuraUrl)?'sakura':retired?'custom':saved.provider
   if(provider&&source!==provider)return fallback
+  return {...await unlockEndpoint(saved),provider:source}
+}
+async function unlockEndpoint(saved:SavedEndpoint):Promise<Endpoint>{
   const endpoint={...saved,key:''}
   delete endpoint.profileVersion
   // The encrypted record is bound to its original provider and URL.
   const id=identity(endpoint)
-  endpoint.provider=source
   try{
     const sealed=endpoint.remember?await (await db()).get('secrets',id):JSON.parse(sessionStorage.getItem(ephemeral(id))??'null') as Sealed|null
     if(sealed){

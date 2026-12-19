@@ -10,12 +10,172 @@ const button=(p:Page,name:string)=>p.getByRole('button',{name,exact:true}).last(
 const type=(p:Page)=>p.getByLabel('密钥类型',{exact:true})
 const url=(p:Page)=>p.getByLabel('服务地址',{exact:true})
 const key=(p:Page)=>p.locator('.connection-pane .secret-input input')
+function delayedConfig(){
+  let release!:()=>void
+  const pending=new Promise<void>(resolve=>{release=resolve})
+  return {pending,release}
+}
 async function start(page:Page){
   await page.goto('./')
   await expect(page.locator('.context-mini')).toContainText('tokens')
 }
 test.beforeEach(async({page})=>{
   await page.route(/^https?:\/\/(?!127\.0\.0\.1:|localhost:)/,r=>r.abort())
+})
+
+test('a six-second config request does not block the editor and resolves in the open dialog',async({page})=>{
+  let calls=0
+  await page.route('**/connection.config.json',async route=>{
+    calls++
+    await new Promise(resolve=>setTimeout(resolve,6000))
+    await route.fulfill({json:{sakura:{url:'https://slow.invalid/novel/'}}})
+  })
+  await page.goto('./',{waitUntil:'domcontentloaded'})
+  await expect(page.locator('.cm-content')).toBeVisible({timeout:3000})
+  await open(page)
+  await expect(page.locator('.connection-pane')).toContainText('正在加载 Sakura')
+  await expect(page.locator('.connection-pane')).not.toContainText('配置不可用')
+  await expect(url(page)).toHaveValue('https://slow.invalid/novel',{timeout:9000})
+  await expect(type(page)).toHaveValue('sakura')
+  await expect(key(page)).toHaveValue('')
+  expect(calls).toBe(1)
+})
+
+test('transient failures retry without credentials and a same-origin redirect keeps the deployment path',async({page,context,baseURL})=>{
+  let calls=0
+  await context.addCookies([{url:baseURL!,name:'session-test',value:'private'}])
+  await page.route('**/connection.config.json',async route=>{
+    const req=route.request()
+    const headers=await req.allHeaders()
+    expect(headers.authorization).toBeUndefined()
+    expect(headers.cookie).toBeUndefined()
+    expect(req.method()).toBe('GET')
+    expect(req.url()).toBe(new URL('./connection.config.json',baseURL).href)
+    calls++
+    if(calls===1)return route.abort('connectionreset')
+    if(calls===2)return route.fulfill({status:503})
+    await route.fulfill({status:302,headers:{location:'./connection.config.json?canonical=1'}})
+  })
+  await start(page)
+  await open(page)
+  await expect(url(page)).toHaveValue(configured,{timeout:10000})
+  await expect(type(page)).toHaveValue('sakura')
+  expect(calls).toBe(3)
+})
+
+test('retries are bounded and manual recovery keeps the active draft on a narrow screen',async({page})=>{
+  await page.setViewportSize({width:360,height:740})
+  let calls=0
+  await page.route('**/connection.config.json',route=>++calls<=3
+    ?route.fulfill({status:502})
+    :route.fulfill({json:{sakura:{url:'https://recovered.invalid/'}}}))
+  await start(page)
+  await button(page,'打开书库').click()
+  await open(page)
+  await expect(page.locator('.config-status')).toContainText('HTTP 502',{timeout:10000})
+  expect(calls).toBe(3)
+  await expect(type(page)).toHaveValue('official')
+  await key(page).fill('pst-unfinished')
+  const pane=page.locator('.connection-pane')
+  expect(await pane.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+  await button(page,'重新加载').click()
+  await expect(type(page).locator('option[value=sakura]')).toBeEnabled()
+  await expect(type(page)).toHaveValue('official')
+  await expect(key(page)).toHaveValue('pst-unfinished')
+  await type(page).selectOption('sakura')
+  await expect(url(page)).toHaveValue('https://recovered.invalid')
+  await expect(key(page)).toHaveValue('')
+  await type(page).selectOption('official')
+  await expect(key(page)).toHaveValue('pst-unfinished')
+  expect(calls).toBe(4)
+})
+
+test('manual reload recovers from invalid JSON and a missing config without reloading the story',async({page})=>{
+  let calls=0
+  await page.route('**/connection.config.json',route=>{
+    calls++
+    if(calls===1)return route.fulfill({contentType:'text/html',body:'<html>Oops</html>'})
+    if(calls===2)return route.fulfill({status:404})
+    return route.fulfill({json:{sakura:{url:'https://reloaded.invalid/'}}})
+  })
+  await start(page)
+  await open(page)
+  await expect(page.locator('.config-status')).toContainText('格式错误')
+  expect(calls).toBe(1)
+  await button(page,'重新加载').click()
+  await expect(page.locator('.config-status')).toContainText('HTTP 404')
+  expect(calls).toBe(2)
+  await button(page,'重新加载').click()
+  await expect(type(page)).toHaveValue('sakura')
+  await expect(url(page)).toHaveValue('https://reloaded.invalid')
+  await expect(page.locator('.config-status')).toHaveCount(0)
+  expect(calls).toBe(3)
+})
+
+test('going online restores Sakura without replacing a custom connection saved during loading',async({page,context})=>{
+  const gate=delayedConfig()
+  let calls=0
+  await page.route('**/connection.config.json',async route=>{
+    if(++calls===1)await gate.pending
+    await route.fulfill({json:{sakura:{url:'https://online.invalid'}}})
+  })
+  await start(page)
+  await open(page)
+  await type(page).selectOption('custom')
+  await url(page).fill('https://self.invalid/v2')
+  await key(page).fill('my-draft')
+  await button(page,'保存连接').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await context.setOffline(true)
+  await open(page)
+  await expect(page.locator('.config-status')).toContainText('离线')
+  gate.release()
+  await context.setOffline(false)
+  await expect(type(page).locator('option[value=sakura]')).toBeEnabled()
+  await expect(type(page)).toHaveValue('custom')
+  await expect(key(page)).toHaveValue('my-draft')
+  await expect(url(page)).toHaveValue('https://self.invalid/v2')
+  await type(page).selectOption('sakura')
+  await expect(url(page)).toHaveValue('https://online.invalid')
+  await expect(key(page)).toHaveValue('')
+  await button(page,'关闭').click()
+  await expect(page.locator('.service-button')).toContainText('自定义接口')
+  expect(calls).toBe(2)
+})
+
+test('a cross-origin redirect cannot supply a new Sakura address',async({page,baseURL})=>{
+  const otherOrigin=new URL('./connection.config.json?redirected',baseURL)
+  otherOrigin.hostname='localhost'
+  await page.route('**/connection.config.json',route=>route.fulfill({status:302,headers:{location:otherOrigin.href}}))
+  await start(page)
+  await open(page)
+  await expect(page.locator('.config-status')).toContainText('配置不可用',{timeout:10000})
+  await expect(type(page).locator('option[value=sakura]')).toBeDisabled()
+  await expect(type(page)).toHaveValue('official')
+})
+
+test('a remembered key stays bound to its exact saved address while a late config is resolved',async({page})=>{
+  const gate=delayedConfig()
+  let calls=0
+  await page.route('**/connection.config.json',async route=>{
+    if(++calls===2)await gate.pending
+    await route.fulfill({json:{sakura:{url:'https://pinned.invalid/novel/'}}})
+  })
+  await start(page)
+  await open(page)
+  await key(page).fill('skr_pinned')
+  await button(page,'保存连接').click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.reload()
+  await open(page)
+  await expect(page.locator('.config-status')).toContainText('正在加载')
+  await expect(url(page)).toHaveValue('https://pinned.invalid/novel')
+  await expect(key(page)).toHaveValue('skr_pinned')
+  gate.release()
+  await expect(type(page)).toHaveValue('sakura')
+  await expect(url(page)).toHaveValue('https://pinned.invalid/novel')
+  await expect(key(page)).toHaveValue('skr_pinned')
+  expect(calls).toBe(2)
 })
 
 test('Sakura is the first-run choice and all three drafts, including their display state, stay separate',async({page})=>{

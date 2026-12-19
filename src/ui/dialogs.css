@@ -65,6 +65,9 @@
 .connection-type {position:relative}
 .connection-type>:is(img,svg) {position:absolute;z-index:1;top:50%;left:14px;transform:translateY(-50%);pointer-events:none;color:var(--accent)}
 .connection-type select {padding:11px 38px 11px 44px;font-weight:600}
+.config-status {display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;color:var(--muted)}
+.config-status .spin {color:var(--accent)}
+.config-status .btn {min-height:32px;padding:4px 8px;color:var(--accent);font-size:13px;white-space:nowrap}
 @supports (appearance:base-select) {
   .connection-type select,.connection-type select::picker(select) {appearance:base-select}
   .connection-type select::picker-icon {display:none}

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { AudioLines, BookOpenText, Check, ChevronDown, CloudDownload, Eye, EyeOff, HardDrive, Keyboard, KeyRound, Link2, LockKeyhole, Palette as PaletteIcon, PlugZap, Settings2, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { AudioLines, BookOpenText, Check, ChevronDown, CloudDownload, Eye, EyeOff, HardDrive, Keyboard, KeyRound, Link2, LoaderCircle, LockKeyhole, Palette as PaletteIcon, PlugZap, RefreshCw, Settings2, SlidersHorizontal, Trash2 } from 'lucide-react'
 import type { Endpoint, ModelSwitchStrategy, Palette, Preferences, Provider } from '../core/types'
 import { defaultPreset, modelName, models, modern, palettes, preferences, presetsFor } from '../core/models'
 import { modelDirectory, needsOpus, officialTier } from '../core/modelDirectory'
@@ -39,8 +39,11 @@ function ConnectionModels({endpoint}:{endpoint:Endpoint}){
 
 function Connection(){
   const w=useStudio()
-  const {sakuraUrl}=w.state
-  const [draft,setDraft]=useState<Endpoint>({...w.endpoint})
+  const {sakuraConfig:config}=w.state
+  const sakuraUrl=config.url
+  // Follow a late site config only until the user edits or selects a profile.
+  const [edited,setDraft]=useState<Endpoint>()
+  const draft=edited??w.endpoint
   const drafts=useRef<Partial<Record<Provider,Endpoint>>>({})
   const [show,setShow]=useState(false)
   const [checking,setChecking]=useState(false)
@@ -51,6 +54,7 @@ function Connection(){
   const resultsRef=useRef<HTMLDivElement>(null)
   const custom=draft.provider==='custom'
   const sakura=draft.provider==='sakura'
+  const waiting=sakura&&!draft.url
   const official=draft.provider==='official'
   const ProviderIcon=custom?Link2:KeyRound
   const keyLabel=sakura?'Sakura Key':'API 密钥'
@@ -61,7 +65,7 @@ function Connection(){
   },[feedback])
   async function select(provider:Provider){
     if(provider===draft.provider||locked||(provider==='sakura'&&!sakuraUrl))return
-    drafts.current[draft.provider]=draft
+    if(!waiting)drafts.current[draft.provider]=draft
     setFeedback(undefined)
     setShow(false)
     const cached=drafts.current[provider]
@@ -76,12 +80,12 @@ function Connection(){
   }
   function change(patch:Partial<Endpoint>){
     setFeedback(undefined)
-    setDraft(d=>({...('key' in patch||'url' in patch?withoutDiscovery(d):d),...patch}))
+    setDraft({...('key' in patch||'url' in patch?withoutDiscovery(draft):draft),...patch})
   }
   async function test(){
     setChecking(true)
     setFeedback(undefined)
-    setDraft(withoutDiscovery)
+    setDraft(withoutDiscovery(draft))
     try{
       const endpoint=connectionFromDraft(draft,sakuraUrl)
       const signal=AbortSignal.any([controller.signal,AbortSignal.timeout(18000)])
@@ -110,10 +114,10 @@ function Connection(){
     if(!ok)return
     await w.forget()
     drafts.current={}
-    setDraft({...w.endpoint});setFeedback(undefined);setShow(false)
+    setDraft(undefined);setFeedback(undefined);setShow(false)
     w.notify('已清除密钥')
   }
-  return <div className="settings-pane stack connection-pane">
+  const header=<>
     <div><h3>API 连接</h3><p className="hint">续写时，密钥和故事上下文会发往下方地址。</p></div>
     <Field label="密钥类型">
       <div className="connection-type">
@@ -121,12 +125,25 @@ function Connection(){
         <Select label="密钥类型" value={draft.provider} disabled={locked} onChange={v=>void select(v as Provider).catch(w.fail)}
           options={[['sakura',providerLabels.sakura,!sakuraUrl],['official',providerLabels.official],['custom',providerLabels.custom]]}/>
       </div>
-      {!sakuraUrl&&<small className="warning-text">Sakura 接口配置不可用，仍可使用官方或自定义接口。</small>}
-      {!custom&&<div className="fixed-host"><Link2 size={14} aria-hidden/>
+      {config.status==='loading'&&<div role="status" className="config-status">
+        <LoaderCircle size={15} className="spin" aria-hidden/>
+        <small>{config.attempt===1?'正在加载 Sakura 接口配置…':'正在重试 Sakura 接口配置（第 '+config.attempt+' 次请求）…'}</small>
+      </div>}
+      {config.status==='unavailable'&&<div role="status" className="config-status">
+        <small className="warning-text">Sakura 接口配置不可用（{config.reason}）</small>
+        <Button variant="ghost" icon={RefreshCw} disabled={locked} onClick={w.retryConfig}>重新加载</Button>
+      </div>}
+      {!custom&&!waiting&&<div className="fixed-host"><Link2 size={14} aria-hidden/>
         <input type="url" aria-label="服务地址" title={draft.url} readOnly value={draft.url}/>
       </div>}
       {official&&<small>订阅查询使用 image.novelai.net。</small>}
     </Field>
+  </>
+  if(waiting)return <div className="settings-pane stack connection-pane">{header}
+    <p className="hint">地址加载完成后即可填写 Sakura Key。你也可以先选择官方或自定义接口。</p>
+  </div>
+  return <div className="settings-pane stack connection-pane">
+    {header}
     {custom&&<Field label="服务地址" help="填写你信任的根地址，可带路径前缀。更改地址后需重新输入密钥。">
       <input aria-label="服务地址" type="url" spellCheck={false} autoComplete="off" value={draft.url} disabled={locked}
         onChange={e=>change({url:e.target.value,key:'',remember:false})}

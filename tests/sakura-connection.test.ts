@@ -2,7 +2,7 @@ import 'fake-indexeddb/auto'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { blankEndpoint, connectionFromDraft, parseSakuraUrl, rootOf } from '../src/core/endpoint'
+import { blankEndpoint, connectionFromDraft, loadSakuraConfig, parseSakuraUrl, rootOf } from '../src/core/endpoint'
 import { clearKeys, persistEndpoint, readEndpoint, saveSetting, setting } from '../src/core/storage'
 import { customEndpoint, defaultEndpoint, OFFICIAL } from '../src/core/models'
 import { probeConnection } from '../src/core/transport'
@@ -33,6 +33,35 @@ test('Sakura config is public, accepts a root path and disables malformed or mis
   assert.throws(()=>connectionFromDraft({...sakura,key:'CDK-sample'},url),/兑换/)
   assert.throws(()=>connectionFromDraft({...official,key:'skr_example'},url),/Sakura Key/)
   assert.deepEqual(connectionFromDraft({...sakura,key:' Bearer '+sakura.key+'  '},url),sakura)
+})
+
+test('the public config has a 15s deadline, accepts slow responses and limits redirects to this origin',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  let requests=0
+  const fetchConfig=t.mock.method(globalThis,'fetch',async(path:string,init:RequestInit)=>{
+    assert.equal(path,'./connection.config.json')
+    assert.equal(init.mode,'same-origin')
+    assert.equal(init.redirect,'follow')
+    assert.equal(init.credentials,'omit')
+    assert.equal(init.cache,'no-store')
+    assert.equal(init.headers,undefined)
+    return new Promise<Response>((resolve,reject)=>{
+      if(++requests===1)setTimeout(()=>resolve(Response.json({sakura:{url}})),6_000)
+      init.signal?.addEventListener('abort',()=>reject(init.signal?.reason),{once:true})
+    })
+  })
+  const signal=new AbortController().signal
+  const slow=loadSakuraConfig(signal)
+  t.mock.timers.tick(6000)
+  assert.deepEqual(await slow,{status:'ready',url})
+  const stalled=loadSakuraConfig(signal)
+  const pending=fetchConfig.mock.calls[1].arguments[1] as RequestInit
+  t.mock.timers.tick(14_999)
+  assert.equal(pending.signal?.aborted,false)
+  t.mock.timers.tick(1)
+  assert.equal(pending.signal?.aborted,true)
+  assert.deepEqual(await stalled,{status:'unavailable',url:null,reason:'请求超时',retryable:true})
+  assert.equal(signal.aborted,false)
 })
 
 test('three encrypted profiles retain their own keys, even if custom and Sakura URLs match',async()=>{
