@@ -1,0 +1,15 @@
+{
+  "name":"Sakura Writer 小说创作",
+  "short_name":"Sakura Writer",
+  "description":"使用 NovelAI 或兼容的原生接口写小说，在本机保存稿件。",
+  "lang":"zh-CN",
+  "id":"./",
+  "start_url":"./",
+  "scope":"./",
+  "display":"standalone",
+  "background_color":"#1a1b2b",
+  "theme_color":"#141524",
+  "icons":[
+    {"src":"./sakura.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}
+  ]
+}

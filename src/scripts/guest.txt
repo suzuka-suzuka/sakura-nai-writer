@@ -1,0 +1,175 @@
+// This file runs only inside the isolated QuickJS VM. Nothing is bound to
+// the host. Inputs and outputs cross the boundary as validated JSON strings.
+(() => {
+  'use strict'
+  const hooks = new Map()
+  const supported = ['onScriptsLoaded','onGenerationRequested','onBeforeContextBuild','onContextBuilt','onResponse','onGenerationEnd']
+  const registered = name => hooks.get(name) || []
+  const logs = []
+  const log = (...args) => {
+    if (logs.length < 100) logs.push(args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ').slice(0,1500))
+  }
+  const copy = value => value == null ? value : JSON.parse(JSON.stringify(value))
+  let data, storage, config, stop, rows, nextId = 1
+  const field = key => ({
+    get: async () => data[key],
+    set: async value => { data[key] = String(value) }
+  })
+  const indexOf = id => {
+    const i = rows.findIndex(row => row.id === id)
+    if (i < 0) throw Error('找不到段落 ' + id)
+    return i
+  }
+  const make = section => ({ id: nextId++, text: String(typeof section === 'string' ? section : section.text ?? '') })
+  const insert = (after, list) => {
+    const items = list.map(make)
+    rows.splice(after === 0 ? 0 : indexOf(after) + 1, 0, ...items)
+    return items.map(row => row.id)
+  }
+  const update = (id, section) => { rows[indexOf(id)].text = String(section.text ?? '') }
+  const text = () => rows.map(row => row.text).join('\n')
+  const position = p => {
+    if (typeof p === 'number') return p
+    const i = indexOf(p.sectionId ?? p.id)
+    return rows.slice(0,i).reduce((n,row) => n + row.text.length + 1,0) + (p.offset ?? p.position ?? 0)
+  }
+  const document = {
+    scan: async callback => {
+      const results = []
+      for (const [i,row] of rows.slice().entries()) {
+        const section = {text:row.text,origin:[],formatting:[]}
+        results.push(callback ? await callback(row.id,section,i) : {sectionId:row.id,section})
+      }
+      return results
+    },
+    sectionIds: async () => rows.map(row => row.id),
+    section: async id => ({text: rows[indexOf(id)].text,origin:[],formatting:[]}),
+    textFromSelection: async (range=data.selection) => text().slice(position(range.from),position(range.to)),
+    append: async value => {
+      const parts = String(value).split('\n')
+      if (!rows.length) rows.push(make(''))
+      rows.at(-1).text += parts.shift()
+      rows.push(...parts.map(make))
+    },
+    appendParagraph: async section => insert(rows.at(-1)?.id ?? 0,[section])[0],
+    appendParagraphs: async sections => insert(rows.at(-1)?.id ?? 0,sections),
+    insertParagraphAfter: async (after,section) => insert(after,[section])[0],
+    insertParagraphsAfter: async (after,sections) => insert(after,sections),
+    removeParagraph: async id => { rows.splice(indexOf(id),1) },
+    removeParagraphs: async ids => { rows = rows.filter(row => !ids.includes(row.id)) },
+    updateParagraph: async (id,section) => typeof id==='object' ? update(id.sectionId,id.section) : update(id,section),
+    updateParagraphs: async changes => { for (const item of changes) update(item.sectionId,item.section) },
+    transaction: async callback => callback(document)
+  }
+  const put = (key,value) => { storage[String(key)] = copy(value) }
+  const store = {
+    get: async key => copy(storage[key]),
+    has: async key => Object.hasOwn(storage,key),
+    getOrDefault: async (key,value) => Object.hasOwn(storage,key) ? copy(storage[key]) : value,
+    list: async () => Object.keys(storage),
+    set: async (key,value) => put(key,value),
+    remove: async key => delete storage[key],
+    setIfAbsent: async (key,value) => {
+      if (Object.hasOwn(storage,key)) return false
+      put(key,value)
+      return true
+    }
+  }
+  const lorebook = {}
+  for (const [name,key] of [['Entry','entries'],['Category','categories']]) {
+    const get = id => data.lorebook[key].find(item => item.id === id)
+    lorebook[key] = async () => copy(data.lorebook[key])
+    lorebook[name.toLowerCase()] = async id => copy(get(id))
+    lorebook['create'+name] = async item => {
+      const id = item.id || 'script-' + Date.now().toString(36) + '-' + (nextId++)
+      if (get(id)) throw Error('设定 ID 重复')
+      const result = {...copy(item),id}
+      data.lorebook[key].push(result)
+      return name === 'Entry' ? id : copy(result)
+    }
+    lorebook['update'+name] = async (id,patch) => {
+      const item = get(id)
+      if (!item) throw Error('找不到设定 ' + id)
+      Object.assign(item,copy(patch),{id})
+    }
+    lorebook['remove'+name] = async id => {
+      data.lorebook[key] = data.lorebook[key].filter(item => item.id !== id)
+      if (key==='categories') for (const item of data.lorebook.entries) if (item.category === id) item.category = ''
+    }
+  }
+  const api = { v1:{
+    log, document, lorebook, storage:store,
+    memory:field('memory'), an:field('note'), systemPrompt:field('system'), prefill:field('prefill'),
+    story:{ title:field('title'), description:field('description'), id:async () => data.storyId },
+    config:{ get:async key => copy(config[key]) },
+    ui:{ toast:log },
+    editor:{ selection:async () => copy(data.selection), getSelection:async () => copy(data.selection) },
+    generationParameters:{
+      get:async () => ({...copy(data.parameters),max_tokens:data.parameters.max_length}),
+      update:async patch => {
+        if (patch.max_tokens != null) patch = {...patch,max_length:patch.max_tokens}
+        for (const key of Object.keys(data.parameters)) if (Object.hasOwn(patch,key)) data.parameters[key] = copy(patch[key])
+      }
+    },
+    hooks:{
+      register:(name,callback) => {
+        if (!supported.includes(name)) throw Error('暂不支持此事件 ' + name)
+        if (typeof callback !== 'function') throw Error('事件需要回调函数')
+        hooks.set(name,[...registered(name),callback])
+        return callback
+      },
+      unregister:(name,callback) => { hooks.set(name,callback ? registered(name).filter(c=>c!==callback) : []) },
+      isRegistered:(name,callback) => callback ? registered(name).includes(callback) : !!registered(name).length
+    },
+    getModel:async () => data.model,
+    getStoryId:async () => data.storyId,
+    getCurrentStep:async () => data.step
+  }}
+  globalThis.__run = async encoded => {
+    try {
+      const event = JSON.parse(encoded)
+      const out = {}
+      if (event.type==='before' || event.type==='manual') {
+        data = event.data
+        rows = data.text.split('\n').map(make)
+        storage = Object.assign(Object.create(null),event.item.storage)
+        config = Object.assign(Object.create(null),event.item.config)
+        const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor
+        const run = new AsyncFunction('api','console','"use strict";\n' + event.item.script.code)
+        await run(api,{ log,info:log,warn:log,error:log,debug:log })
+        for (const fn of registered('onScriptsLoaded')) await fn({})
+        if (event.type === 'before') {
+          if (!event.dryRun) for (const fn of registered('onGenerationRequested')) {
+            const result = await fn({ model:data.model })
+            if (result?.stop || result?.stopGeneration || result?.cancel || result===false) stop = true
+          }
+          if (!stop) for (const fn of registered('onBeforeContextBuild')) await fn({dryRun:event.dryRun})
+        }
+        data.text = text()
+        out.data = data
+        out.stop = !!stop
+      } else if (event.type==='context') {
+        let messages = event.messages
+        for (const fn of registered('onContextBuilt')) {
+          const result = await fn({messages,dryRun:event.dryRun})
+          if (Array.isArray(result)) messages = result
+          else if (result?.messages) messages = result.messages
+        }
+        out.messages = messages
+      } else if (event.type==='after') {
+        let parts = [event.text]
+        for (const fn of registered('onResponse')) {
+          const result = await fn({text:parts,tokenIds:[],logprobs:[],final:true})
+          if (Array.isArray(result)) parts = result
+          else if (Array.isArray(result?.text)) parts = result.text
+          else if (typeof result?.text==='string') parts = [result.text]
+        }
+        out.text = parts.join('')
+        for (const fn of registered('onGenerationEnd')) await fn({cancelled:false})
+      }
+      globalThis.__result = JSON.stringify({ok:true,...out,storage,hooks:[...hooks.keys()],log:logs.splice(0)})
+    } catch (error) {
+      globalThis.__result = JSON.stringify({ok:false,error:String(error?.message || error).slice(0,800)})
+    }
+  }
+})()

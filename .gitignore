@@ -1,0 +1,12 @@
+node_modules/
+dist/
+release/
+test-results/
+playwright-report/
+coverage/
+.scratch/
+.env*
+!.env.example
+*.log
+*.tsbuildinfo
+.DS_Store
