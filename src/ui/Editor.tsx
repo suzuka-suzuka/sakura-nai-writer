@@ -121,6 +121,7 @@ export function Editor(){
   const current=w.state.running?.preview??w.doc
   const text=useMemo(()=>plain(current.runs),[current.runs])
   useLayoutEffect(()=>{
+    let touchInput=false
     const editor=new EditorView({
       parent:parent.current!,
       state:EditorState.create({
@@ -129,8 +130,15 @@ export function Editor(){
           EditorView.lineWrapping,spans,lock.of(editing(w.busy)),spellcheck.of(spelling(w.prefs.spellcheck)),
           EditorState.phrases.of(translations),placeholder('在这里写下故事的第一句话…'),
           search({top:true}),keymap.of([...searchKeymap,...defaultKeymap.filter(k=>!k.key?.includes('Enter')||k.key==='Enter')]),
+          EditorView.domEventObservers({
+            // Some browsers send a plain MouseEvent for a long press, even after touchend.
+            pointerdown(e){touchInput=e.pointerType==='touch'},
+            touchstart(){touchInput=true},
+            keydown(){touchInput=false},
+          }),
           EditorView.domEventHandlers({
             contextmenu(e,v){
+              if(touchInput||e.pointerType==='touch')return false
               if(w.busy||(e.ctrlKey||e.metaKey)!==w.prefs.swapMenu)return false
               e.preventDefault()
               if(v.state.selection.main.empty){

@@ -109,6 +109,41 @@ test('paragraph wand targets only the hovered paragraph without changing the sel
   await expect(target).toHaveText(line)
 })
 
+test.describe('touchscreen editor',()=>{
+  test.use({hasTouch:true,isMobile:true,viewport:{width:390,height:844}})
+
+  test('long press leaves native selection available to the writing tools',async({page})=>{
+    const line=editor(page).locator('.cm-line').first()
+    await editor(page).focus()
+    const selected=await line.evaluate(el=>{
+      const node=document.createTreeWalker(el,NodeFilter.SHOW_TEXT).nextNode()!
+      document.getSelection()!.setBaseAndExtent(node,0,node,4)
+      return node.textContent!.slice(0,4)
+    })
+    await expect(page.locator('.selection-tools')).toContainText('已选 4 字')
+    const allowed=await line.evaluate(el=>el.dispatchEvent(new PointerEvent('contextmenu',{
+      bubbles:true,cancelable:true,pointerType:'touch',button:2,
+    })))
+    expect(allowed).toBe(true)
+    await expect(page.locator('.editor-menu')).toHaveCount(0)
+    expect(await page.evaluate(()=>document.getSelection()?.toString())).toBe(selected)
+    await btn(page,'改写').tap()
+    await expect(page.locator('.tool-source')).toHaveText(selected)
+  })
+
+  test('a touch menu without pointer metadata and a mouse right-click stay distinct',async({page})=>{
+    const line=editor(page).locator('.cm-line').first()
+    await line.tap()
+    const allowed=await line.evaluate(el=>el.dispatchEvent(new MouseEvent('contextmenu',{
+      bubbles:true,cancelable:true,button:2,
+    })))
+    expect(allowed).toBe(true)
+    await expect(page.locator('.editor-menu')).toHaveCount(0)
+    await line.click({button:'right'})
+    await expect(page.locator('.editor-menu')).toBeVisible()
+  })
+})
+
 test('edge swipes open and close drawers, vertical scrolling and two fingers never toggle them',async({page})=>{
   await page.setViewportSize({width:390,height:844})
   const cdp=await page.context().newCDPSession(page)
